@@ -12,11 +12,17 @@ import {once} from 'node:events';
 
 const binary=resolve(process.argv[2]||'target/debug/rustclipsync-server');
 const screenshots=resolve(process.argv[3]||'target/admin-ui');
+const manifest=await readFile(new URL('../Cargo.toml',import.meta.url),'utf8');
+const version=manifest.match(/^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"$/m)?.[1];
+assert.ok(version,'package version in Cargo.toml');
+const major=Number(version.split('.')[0]);
+const nextTag=`v${major+1}.0.0`;
+const previousTag=`v${major-1}.0.0`;
 const password='disposable-admin-password',devicePassword='disposable-device-password';
 const temp=await mkdtemp(join(tmpdir(),'rcs-admin-ui-'));
 let server,chrome,proxy,ws;
 let holdNextDeviceRequest=false,heldDeviceResponse;
-let releaseFixture={status:200,value:{tag_name:'v3.1.0',draft:false,prerelease:false}};const releaseRequests=[];
+let releaseFixture={status:200,value:{tag_name:nextTag,draft:false,prerelease:false}};const releaseRequests=[];
 const releaseUrl='https://api.github.com/repos/Infinifar/rustclipsync-server/releases/latest';
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function port(){const socket=net.createServer();socket.listen(0,'127.0.0.1');await once(socket,'listening');const p=socket.address().port;await new Promise(r=>socket.close(r));return p;}
@@ -137,13 +143,13 @@ try {
   await evaluate(`window.scrollTo(0,0)`);
   assert.equal(await evaluate(`fetch('/api/admin/sync-settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({backfillWindowMinutes:5})}).then(r=>r.status)`),403);
   await click('#tab-about');
-  assert.equal(await evaluate(`document.getElementById('server-version').textContent`),'3.0.0');
+  assert.equal(await evaluate(`document.getElementById('server-version').textContent`),version);
   assert.equal(await evaluate(`document.getElementById('protocol-version').textContent`),'3');
   assert.deepEqual(remoteRequests,[],'About must not check for updates automatically');
   const cases=[
-    [200,{tag_name:'v3.1.0',draft:false,prerelease:false,html_url:'https://example.invalid/unsafe'},'newer release'],
-    [200,{tag_name:'v3.0.0',draft:false,prerelease:false},'latest release'],
-    [200,{tag_name:'v2.0.0',draft:false,prerelease:false},'newer than'],
+    [200,{tag_name:nextTag,draft:false,prerelease:false,html_url:'https://example.invalid/unsafe'},'newer release'],
+    [200,{tag_name:`v${version}`,draft:false,prerelease:false},'latest release'],
+    [200,{tag_name:previousTag,draft:false,prerelease:false},'newer than'],
     [403,{},'rate limit'],[404,{},'No published'],
     [200,{tag_name:'v3.1.0<script>',draft:false,prerelease:false},'could not be verified'],
     [200,{tag_name:'v3.1.0',draft:false,prerelease:true},'could not be verified'],
@@ -152,7 +158,7 @@ try {
   for(const [status,value,text] of cases){releaseFixture={status,value};await click('#check-update');await wait(`!document.getElementById('check-update').disabled && document.getElementById('update-status').textContent.includes(${JSON.stringify(text)})`);}
   assert.equal(await evaluate(`document.getElementById('release-link').href`),'https://github.com/Infinifar/rustclipsync-server/releases/latest','release URLs stay pinned to the project');
   for(const request of releaseRequests){assert.equal(request.url,releaseUrl);assert.ok(!Object.keys(request.headers).some(key=>['cookie','authorization','x-csrf-token'].includes(key.toLowerCase())),'no admin/device credentials to GitHub');assert.ok(!request.headers.Referer,'no referrer to GitHub');}
-  releaseFixture={status:200,value:{tag_name:'v3.1.0',draft:false,prerelease:false}};await click('#check-update');await wait(`!document.getElementById('check-update').disabled && document.getElementById('update-status').textContent.includes('newer release')`);
+  releaseFixture={status:200,value:{tag_name:nextTag,draft:false,prerelease:false}};await click('#check-update');await wait(`!document.getElementById('check-update').disabled && document.getElementById('update-status').textContent.includes('newer release')`);
   await capture('about-desktop',1440,1045);await capture('about-mobile',390,844,true);
   await click('#language');await capture('about-mobile-zh',390,844,true);await click('#language');
   assert.ok(await evaluate(`document.documentElement.scrollWidth<=window.innerWidth`),'About fits mobile');

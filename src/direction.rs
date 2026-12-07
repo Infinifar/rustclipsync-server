@@ -307,6 +307,19 @@ pub struct Acknowledged {
     expires_at: Option<i64>,
     revoked: bool,
 }
+#[derive(Debug)]
+struct Mutation {
+    ack: Acknowledged,
+    routing_changed: bool,
+}
+impl Mutation {
+    fn notify_waiters(self, app: &Shared) -> Acknowledged {
+        if self.routing_changed {
+            let _ = app.events.send(());
+        }
+        self.ack
+    }
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
@@ -343,7 +356,7 @@ fn mutate(
     revoke: Option<&Revoke>,
     source: &str,
     now: i64,
-) -> Result<Acknowledged, Fault> {
+) -> Result<Mutation, Fault> {
     rt.attempt(&device.id)?;
     let (sid, version, op, payload) = if let Some(u) = update {
         (
@@ -369,86 +382,101 @@ fn mutate(
     ensure_device(&tx, device)?;
     expire(&tx, rt, now)?;
     let old = snapshot(&tx, &device.id)?;
-    let last: Option<(String, String)> = tx
+    let last: Option<(String, String, i64)> = tx
         .query_row(
-            "SELECT last_op,last_payload FROM rcs_direction WHERE device_id=?1",
+            "SELECT last_op,last_payload,lease_until FROM rcs_direction WHERE device_id=?1",
             [&device.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if old.version == version && last == Some((op.into(), payload.clone())) {
-        if op == "update" && old.direction.is_none() {
+    let exact_retry = old.version == version
+        && last
+            .as_ref()
+            .is_some_and(|(last_op, last_payload, _)| last_op == op && last_payload == &payload);
+    let lease_expired = last.is_none_or(|(_, _, lease_until)| lease_until <= now);
+    let connect = update.is_some_and(|u| u.connect);
+    let direction = update.map(|u| u.direction.text());
+    let paused = update.is_some_and(|u| u.paused);
+    let expires_at = update.map(|_| now + TTL);
+    let active = update.is_some() && !paused;
+    let lease_until = if active { now + LEASE } else { 0 };
+
+    if exact_retry {
+        if update.is_some() && old.direction.is_none() {
             return Err(Fault::revoked());
         }
-        tx.execute("UPDATE rcs_direction SET expires=CASE WHEN direction IS NOT NULL THEN ?2 ELSE expires END,lease_until=CASE WHEN direction IS NOT NULL AND paused=0 THEN ?3 ELSE 0 END,source=?4 WHERE device_id=?1",params![device.id,now+TTL,now+LEASE,source])?;
-        if op == "update"
-            && !old.paused
-            && old.direction.as_deref().is_some_and(|d| d != "PUSH_ONLY")
-            && window(&tx, rt) > 0
-        {
-            tx.execute("INSERT OR IGNORE INTO rcs_delivery(device_id,message_id,revision,session_id,expires,backfill) SELECT device_id,message_id,revision,?2,expires,1 FROM rcs_backfill WHERE device_id=?1 AND expires>?3 AND revision>(SELECT ack_revision FROM v1_devices WHERE id=?1)",params![device.id,sid,now])?;
+        // Keep an accepted HTTP lease when the same WebSocket payload arrives later.
+        tx.execute(
+            "UPDATE rcs_direction SET expires=?2,lease_until=?3,
+             source=CASE WHEN source='HTTP' THEN source ELSE ?4 END WHERE device_id=?1",
+            params![device.id, expires_at, lease_until, source],
+        )?;
+    } else {
+        if version != old.version.checked_add(1).ok_or_else(Fault::internal)? {
+            return Err(Fault::stale(old.version));
         }
-        tx.execute("UPDATE rcs_direction SET issued_revision=max(issued_revision,coalesce((SELECT revision FROM rcs_delivery WHERE device_id=?1),0)) WHERE device_id=?1",[&device.id])?;
-        tx.commit()?;
-        return Ok(Acknowledged {
+        if !connect && (old.direction.is_none() || old.session_id.as_deref() != Some(sid)) {
+            return Err(Fault::revoked());
+        }
+        if connect && old.session_id.as_deref() == Some(sid) {
+            return Err(Fault::stale(old.version));
+        }
+        let discard_backfill = paused || direction.is_none_or(|d| d == "PUSH_ONLY");
+        if connect || discard_backfill {
+            tx.execute("DELETE FROM rcs_delivery WHERE device_id=?1", [&device.id])?;
+        }
+        if discard_backfill {
+            tx.execute("DELETE FROM rcs_backfill WHERE device_id=?1", [&device.id])?;
+        }
+        tx.execute("INSERT INTO rcs_direction(device_id,session_id,version,direction,paused,updated,expires,lease_until,last_op,last_payload,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(device_id) DO UPDATE SET session_id=excluded.session_id,version=excluded.version,direction=excluded.direction,paused=excluded.paused,updated=excluded.updated,expires=excluded.expires,lease_until=excluded.lease_until,last_op=excluded.last_op,last_payload=excluded.last_payload,source=excluded.source",params![device.id,sid,version,direction,paused,now,expires_at,lease_until,op,payload,source])?;
+    }
+
+    // A newly active lease can offer the offline candidate at its stored expiry.
+    let opened_lease = active && ((connect && !exact_retry) || lease_expired);
+    let promoted = if opened_lease
+        && matches!(direction, Some("RECEIVE_ONLY" | "BIDIRECTIONAL"))
+        && window(&tx, rt) > 0
+    {
+        tx.execute(
+            "INSERT INTO rcs_delivery(device_id,message_id,revision,session_id,expires,backfill)
+             SELECT b.device_id,b.message_id,b.revision,?2,b.expires,1
+             FROM rcs_backfill b JOIN v1_devices d ON b.device_id=d.id
+             WHERE b.device_id=?1 AND b.expires>?3 AND b.revision>d.ack_revision
+             ON CONFLICT(device_id) DO NOTHING",
+            params![device.id, sid, now],
+        )?
+    } else {
+        0
+    };
+    tx.execute("UPDATE rcs_direction SET issued_revision=max(issued_revision,coalesce((SELECT revision FROM rcs_delivery WHERE device_id=?1),0)) WHERE device_id=?1",[&device.id])?;
+    tx.commit()?;
+    rt.metrics
+        .backfills
+        .fetch_add(promoted as u64, Ordering::Relaxed);
+    if !exact_retry {
+        rt.metrics.reports.fetch_add(1, Ordering::Relaxed);
+        if source == "WS" {
+            rt.metrics.ws.fetch_add(1, Ordering::Relaxed);
+        } else {
+            rt.metrics.http.fetch_add(1, Ordering::Relaxed);
+        }
+        if update.is_none() {
+            rt.metrics.revoked.fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::debug!(event="sync.direction.accepted",device_id=%device.id,version,source,operation=op,paused);
+    }
+    Ok(Mutation {
+        ack: Acknowledged {
             device_id: device.id.clone(),
             session_id: sid.clone(),
             version,
             server_time: now,
-            expires_at: if old.direction.is_some() {
-                Some(now + TTL)
-            } else {
-                None
-            },
-            revoked: op == "revoke",
-        });
-    }
-    if version != old.version.checked_add(1).ok_or_else(Fault::internal)? {
-        return Err(Fault::stale(old.version));
-    }
-    let connect = update.is_some_and(|u| u.connect);
-    if !connect && (old.direction.is_none() || old.session_id.as_deref() != Some(sid)) {
-        return Err(Fault::revoked());
-    }
-    if connect && old.session_id.as_deref() == Some(sid) {
-        return Err(Fault::stale(old.version));
-    }
-    let direction = update.map(|u| u.direction.text());
-    let paused = update.is_some_and(|u| u.paused);
-    if connect || paused || update.is_none() {
-        tx.execute("DELETE FROM rcs_delivery WHERE device_id=?1", [&device.id])?;
-    }
-    if paused || update.is_none() || update.is_some_and(|u| u.direction == SyncDirection::PushOnly)
-    {
-        tx.execute("DELETE FROM rcs_backfill WHERE device_id=?1", [&device.id])?;
-        tx.execute("DELETE FROM rcs_delivery WHERE device_id=?1", [&device.id])?;
-    }
-    tx.execute("INSERT INTO rcs_direction(device_id,session_id,version,direction,paused,updated,expires,lease_until,last_op,last_payload,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(device_id) DO UPDATE SET session_id=excluded.session_id,version=excluded.version,direction=excluded.direction,paused=excluded.paused,updated=excluded.updated,expires=excluded.expires,lease_until=excluded.lease_until,last_op=excluded.last_op,last_payload=excluded.last_payload,source=excluded.source",params![device.id,sid,version,direction,paused,now,update.map(|_|now+TTL),if update.is_some()&&!paused{now+LEASE}else{0},op,payload,source])?;
-    if connect && !paused && direction.is_some_and(|d| d != "PUSH_ONLY") && window(&tx, rt) > 0 {
-        let moved=tx.execute("INSERT OR REPLACE INTO rcs_delivery(device_id,message_id,revision,session_id,expires,backfill) SELECT device_id,message_id,revision,?2,expires,1 FROM rcs_backfill WHERE device_id=?1 AND expires>?3 AND revision>(SELECT ack_revision FROM v1_devices WHERE id=?1)",params![device.id,sid,now])?;
-        rt.metrics
-            .backfills
-            .fetch_add(moved as u64, Ordering::Relaxed);
-    }
-    tx.execute("UPDATE rcs_direction SET issued_revision=max(issued_revision,coalesce((SELECT revision FROM rcs_delivery WHERE device_id=?1),0)) WHERE device_id=?1",[&device.id])?;
-    tx.commit()?;
-    rt.metrics.reports.fetch_add(1, Ordering::Relaxed);
-    if source == "WS" {
-        rt.metrics.ws.fetch_add(1, Ordering::Relaxed);
-    } else {
-        rt.metrics.http.fetch_add(1, Ordering::Relaxed);
-    }
-    if update.is_none() {
-        rt.metrics.revoked.fetch_add(1, Ordering::Relaxed);
-    }
-    tracing::debug!(event="sync.direction.accepted",device_id=%device.id,version,source,operation=op,paused);
-    Ok(Acknowledged {
-        device_id: device.id.clone(),
-        session_id: sid.clone(),
-        version,
-        server_time: now,
-        expires_at: update.map(|_| now + TTL),
-        revoked: update.is_none(),
+            expires_at,
+            revoked: update.is_none(),
+        },
+        routing_changed: opened_lease
+            || (!exact_retry
+                && (connect || old.direction.as_deref() != direction || old.paused != paused)),
     })
 }
 pub fn session(
@@ -659,9 +687,7 @@ async fn update(
     if result.is_err() {
         app.direction.metrics.errors.fetch_add(1, Ordering::Relaxed);
     }
-    let ack = result?;
-    let _ = app.events.send(());
-    Ok(Json(ack))
+    Ok(Json(result?.notify_waiters(&app)))
 }
 async fn revoke(
     State(app): State<Shared>,
@@ -671,7 +697,7 @@ async fn revoke(
 ) -> Result<Json<Acknowledged>, Fault> {
     ownership(&device, &id)?;
     let Json(input) = input.map_err(|_| Fault::invalid())?;
-    let ack = mutate(
+    let result = mutate(
         &mut *app.db.lock().await,
         &app.direction,
         &device,
@@ -680,8 +706,7 @@ async fn revoke(
         "HTTP",
         crate::presence::unix_time(),
     )?;
-    let _ = app.events.send(());
-    Ok(Json(ack))
+    Ok(Json(result.notify_waiters(&app)))
 }
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -737,7 +762,18 @@ async fn socket_loop(mut socket: WebSocket, app: Shared, device: Device) {
                     }
                     Err(_)=>Err(Fault::invalid())
                 };
-                let value=match result {Ok(ack)=>{let mut v=serde_json::to_value(ack).unwrap_or(serde_json::Value::Null);v["type"]=serde_json::json!("SyncDirectionAck");let _=app.events.send(());v},Err(f)=>{app.direction.metrics.errors.fetch_add(1,Ordering::Relaxed);serde_json::json!({"type":"SyncDirectionError","code":f.code,"version":f.version})}};
+                let value = match result {
+                    Ok(mutation) => {
+                        let ack = mutation.notify_waiters(&app);
+                        let mut value = serde_json::to_value(ack).unwrap_or(serde_json::Value::Null);
+                        value["type"] = serde_json::json!("SyncDirectionAck");
+                        value
+                    }
+                    Err(fault) => {
+                        app.direction.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({"type":"SyncDirectionError","code":fault.code,"version":fault.version})
+                    }
+                };
                 if socket.send(Message::Text(value.to_string().into())).await.is_err(){break;}
             }
         }

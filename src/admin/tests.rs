@@ -1270,5 +1270,8 @@ async fn about_version_requires_admin_and_contains_no_runtime_configuration() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let result = body(response).await;
-    assert_eq!(result, json!({"version":"3.0.0","protocolVersion":"3"}));
+    assert_eq!(
+        result,
+        json!({"version":env!("CARGO_PKG_VERSION"),"protocolVersion":"3"})
+    );
 }

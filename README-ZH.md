@@ -1,6 +1,6 @@
 # RustClipSync Server
 
-当前版本 **3.0.0**，要求**协议 3**（`/api/...`）。请配套升级兼容客户端；已有设备令牌、游标和加密数据继续保存。见[发布说明](releases/v3.0.0.md)。
+当前版本 **3.0.1** 使用**协议 3**（`/api/...`）。现有协议 3 的配对和加密数据可直接沿用。见[发布说明](releases/v3.0.1.md)。
 
 [English](README.md) · 简体中文
 
@@ -8,7 +8,7 @@ RustClipSync 是面向个人设备的轻量 Rust 文本剪贴板同步服务，�
 
 ## 客户端与协议
 
-- Android：[Fcitx5 Android 输入法 fork](https://github.com/Infinifar/fcitx5-android-bibi-keyboard)，内置 RustClipSync 同步模块，保留说点啥语音输入支持。
+- Android：[RustClipSync Mobile](https://github.com/Infinifar/rustclipsync-mobile) 和 [Fcitx5 Android 输入法 fork](https://github.com/Infinifar/fcitx5-android-bibi-keyboard)。
 - Omarchy：[Omaclipsync 插件](https://github.com/Infinifar/omaclipsync)。
 - Windows 与 Linux：[RustClipSync Desktop](https://github.com/Infinifar/rustclipsync-desktop)，Windows 11 使用 WinUI 3，Linux 使用独立的 Qt 6/QML 界面，支持后台同步、加密历史和敏感收件区。Linux 提供面向 Debian 12、Ubuntu 24.04、Fedora 43 和 Arch/Omarchy 的 x86_64 安装包，无需 Omarchy 或 Quickshell。可从 [Release 页面](https://github.com/Infinifar/rustclipsync-desktop/releases)下载；Windows 安装包目前未签名。安装及桌面要求见 [Linux 使用说明](https://github.com/Infinifar/rustclipsync-desktop/blob/main/LINUX.md)：支持 X11，Wayland 需要 data-control 支持，缺少该协议的 GNOME/Wayland 会话暂不支持。
 - 共享客户端核心：[rustclipsync-core](https://github.com/Infinifar/rustclipsync-core)，提供 Rust 客户端的同步状态机和 HTTPS 协议实现；Windows/Linux 桌面客户端与 Omaclipsync 插件分别提供平台适配。
@@ -18,12 +18,14 @@ RustClipSync 是面向个人设备的轻量 Rust 文本剪贴板同步服务，�
 
 | 组件 | 版本 |
 | --- | --- |
-| 服务端 | **3.0.0** |
-| Windows/Linux 桌面端 | **0.5.0** |
-| Omaclipsync | **0.4.0** |
-| Rust 共享 core | **0.4.0** |
+| 服务端 | **3.0.1** |
+| Windows/Linux 桌面端 | **0.5.3** |
+| Android 移动端 | **0.2.2** |
+| Android 小企鹅输入法 | **0.1.6** |
+| Omaclipsync | **0.4.2** |
+| Rust 共享 core | **0.4.1** |
 
-移动端与 Fcitx 输入法单独发布，本批不合并或发布这些项目。切换共享服务端前，请确认已安装构建支持协议 3；否则固定服务端 **v2.0.0**。3.0.0 会明确拒绝旧客户端，不会回退到旧广播行为。
+协议 2 客户端搭配服务端 **v2.0.0**。协议 3 客户端可使用上表对应构建。
 
 只同步 UTF-8 文本，单条上限 10 MiB，不支持图片、文件或按用户隔离的剪贴板。唯一管理员可管理多个同步账户，它们共享同一份剪贴板。敏感文本默认不传输；只有来源应用明确标记的敏感内容才能被识别。
 
@@ -42,7 +44,7 @@ RustClipSync 是面向个人设备的轻量 Rust 文本剪贴板同步服务，�
 
 ## Docker Compose 部署
 
-需要 Docker Compose、可用的 HTTPS 反向代理或 Cloudflare Tunnel。单个 `docker-compose.yml` 已包含同步服务和 Web 管理配置，使用 `latest` 镜像；升级时先备份数据、补齐下述管理员和 Origin 设置，再执行 `docker compose pull` 和 `docker compose up -d`。如需固定版本，可将标签改为 `v3.0.0`。容器仅在宿主机 `127.0.0.1:8090` 开放端口：
+需要 Docker Compose、可用的 HTTPS 反向代理或 Cloudflare Tunnel。单个 `docker-compose.yml` 已包含同步服务和 Web 管理配置，使用 `latest` 镜像；升级时先备份数据、补齐下述管理员和 Origin 设置，再执行 `docker compose pull` 和 `docker compose up -d`。如需固定版本，可将标签改为 `v3.0.1`。容器仅在宿主机 `127.0.0.1:8090` 开放端口：
 
 ```yaml
 services:

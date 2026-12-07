@@ -1,6 +1,6 @@
 [package]
 name = "rustclipsync-server"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 license = "MIT"
 
@@ -23,4 +23,5 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"

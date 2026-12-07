@@ -15,7 +15,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{
+    sync::{OwnedSemaphorePermit, broadcast::error::RecvError},
+    time::{Instant, timeout_at},
+};
 use uuid::Uuid;
 
 use crate::{MAX_TEXT, Shared, db_error, require};
@@ -463,7 +466,8 @@ async fn changes(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     // Subscribe before checking state to avoid missing a concurrent commit.
     let mut events = app.events.subscribe();
-    for attempt in 0..2 {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
         let current = {
             let db = app.db.lock().await;
             authorize_session(&db, &app, &device, &headers, false)?;
@@ -478,8 +482,11 @@ async fn changes(
         if current.revision > query.after || current.delivery_revision.is_some() {
             return Ok(([(header::CACHE_CONTROL, "no-store")], Json(current)).into_response());
         }
-        if attempt == 0 {
-            let _ = tokio::time::timeout(Duration::from_secs(25), events.recv()).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(Err(RecvError::Closed)) = timeout_at(deadline, events.recv()).await {
+            break;
         }
     }
     Ok((
@@ -1252,6 +1259,67 @@ mod tests {
         };
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(shared.waiters.available_permits(), capacity);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_poll_keeps_its_deadline_across_unrelated_notifications() {
+        let (shared, app) = app();
+        let (_, auth, reg) = register_device(&app).await;
+        let epoch = reg["epoch"].as_str().unwrap();
+        let url = format!("/api/changes?epoch={epoch}&after=0");
+        let started = tokio::time::Instant::now();
+        let mut poll = std::pin::pin!(request(&app, Method::GET, &url, &auth, Body::empty()));
+        assert!(futures_util::poll!(poll.as_mut()).is_pending());
+        for size in [1, 32, 1] {
+            tokio::time::advance(Duration::from_secs(8)).await;
+            for _ in 0..size {
+                shared.events.send(()).unwrap();
+            }
+            assert!(
+                futures_util::poll!(poll.as_mut()).is_pending(),
+                "unchanged state must keep the request waiting"
+            );
+        }
+        let response = tokio::time::timeout_at(started + Duration::from_secs(26), poll).await;
+        assert_eq!(
+            response
+                .expect("broadcasts must not reset the deadline")
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(tokio::time::Instant::now() >= started + Duration::from_secs(25));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direction_updates_wake_waiters_only_on_routing_changes() {
+        let (shared, app) = app();
+        let (id, auth, _) = register_device(&app).await;
+        let path = format!("/api/devices/{id}/sync-direction");
+        let mut events = shared.events.subscribe();
+        let mut wakes = Vec::new();
+        for (version, direction, connect) in [
+            (1, "BIDIRECTIONAL", true),
+            (2, "BIDIRECTIONAL", false),
+            (2, "BIDIRECTIONAL", false),
+            (3, "PUSH_ONLY", false),
+        ] {
+            let response = request(
+                &app,
+                Method::PUT,
+                &path,
+                &auth,
+                json!({"sessionId":id,"version":version,"direction":direction,"paused":false,"connect":connect})
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            wakes.push(events.try_recv().is_ok());
+        }
+        assert_eq!(
+            wakes,
+            [false, false, false, true],
+            "an exact retry and a versioned renewal must leave waiters asleep"
+        );
     }
 
     #[tokio::test]

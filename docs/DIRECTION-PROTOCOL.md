@@ -75,7 +75,8 @@ Disconnect only releases online presence, retaining direction eligibility until
 expiry. HTTP uses an explicitly bounded online session lease, distinct from the
 admin UI's 60-second activity badge. Persistent per-device unacknowledged
 candidates protect against detection gaps. Online delivery is bound to the
-accepted session. Reconnect must ACK the latest direction before delivery.
+accepted session. The server promotes an eligible candidate in the same
+transaction that confirms a fresh connection or renews an expired session lease.
 
 Offline backfill is one row per device referencing a shared message, separate
 from the global current message; no text copies per device. Overwrite only with
@@ -86,6 +87,8 @@ and clears old backfill so 0->nonzero cannot revive it. Pause/revoke/expiry
 clears pending delivery/backfill. New-device pairing does not create history.
 Promoted offline delivery retains its original deadline and is removed when
 backfill is disabled; live delivery is not subject to the offline window.
+Routine lease renewals stay quiet. A notification waiter keeps its original
+25-second deadline across wakeups and rereads the device's authorized metadata.
 An issued-revision watermark authorizes delayed ACKs after pause/slot replacement
 without restoring body access. ACK matching device+message+delivery revision conditionally removes delivery
 and backfill; an old ACK must not erase a newer candidate. All device/account

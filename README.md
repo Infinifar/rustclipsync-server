@@ -1,6 +1,6 @@
 # RustClipSync Server
 
-Version **3.0.0** requires **wire protocol 3** at `/api/...`. Upgrade compatible clients together; existing device tokens, cursors and encrypted data remain stored. See the [release notes](releases/v3.0.0.md).
+Version **3.0.1** uses **wire protocol 3** at `/api/...`. Existing protocol-3 pairings and encrypted data carry forward. See the [release notes](releases/v3.0.1.md).
 
 English · [简体中文](README-ZH.md)
 
@@ -8,7 +8,7 @@ RustClipSync is a lightweight Rust text clipboard server for personal devices, d
 
 ## Clients and protocol
 
-- Android: [Fcitx5 Android input method fork](https://github.com/Infinifar/fcitx5-android-bibi-keyboard), with built-in RustClipSync synchronization and BiBi voice input support.
+- Android: [RustClipSync Mobile](https://github.com/Infinifar/rustclipsync-mobile) and the [Fcitx5 Android input method fork](https://github.com/Infinifar/fcitx5-android-bibi-keyboard).
 - Omarchy: [Omaclipsync plugin](https://github.com/Infinifar/omaclipsync).
 - Windows and Linux: [RustClipSync Desktop](https://github.com/Infinifar/rustclipsync-desktop), with a WinUI 3 interface on Windows 11 and a standalone Qt 6/QML interface on Linux, plus background synchronization, encrypted history and a sensitive inbox. Linux x86_64 packages target Debian 12, Ubuntu 24.04, Fedora 43 and Arch/Omarchy; the Linux app does not require Omarchy or Quickshell. Download from [Releases](https://github.com/Infinifar/rustclipsync-desktop/releases); Windows installers are currently unsigned. See the [Linux guide](https://github.com/Infinifar/rustclipsync-desktop/blob/main/LINUX.md) for installation and desktop requirements: X11 is supported; Wayland requires data-control support, and GNOME/Wayland sessions without it are currently unsupported.
 - Shared client library: [rustclipsync-core](https://github.com/Infinifar/rustclipsync-core) implements the Rust synchronization state machine and HTTPS protocol; RustClipSync Desktop on Windows/Linux and the Omaclipsync plugin provide their own platform adapters.
@@ -18,15 +18,14 @@ RustClipSync is a lightweight Rust text clipboard server for personal devices, d
 
 | Component | Release |
 | --- | --- |
-| Server | **3.0.0** |
-| Windows/Linux desktop | **0.5.0** |
-| Omaclipsync | **0.4.0** |
-| Shared Rust core | **0.4.0** |
+| Server | **3.0.1** |
+| Windows/Linux desktop | **0.5.3** |
+| Android mobile | **0.2.2** |
+| Android Fcitx keyboard | **0.1.6** |
+| Omaclipsync | **0.4.2** |
+| Shared Rust core | **0.4.1** |
 
-Mobile applications and Fcitx input methods are released separately and are not
-merged or published in this batch. Verify that the installed build implements
-protocol 3 before upgrading a shared server. Otherwise pin server **v2.0.0**;
-older clients are explicitly rejected by 3.0.0 rather than silently broadcast to.
+Clients using wire protocol 2 pair with server **v2.0.0**. Wire protocol 3 requires a compatible client build.
 
 Only UTF-8 text is synchronized, up to 10 MiB per item. Images, files and separate per-user clipboards are not supported. Multiple sync accounts can be grouped under the one administrator; they share the same clipboard. Marked sensitive text is not synchronized by default; only content marked by its source application can be recognized.
 
@@ -45,7 +44,7 @@ These projects have not undergone a controlled comparative performance or securi
 
 ## Docker Compose deployment
 
-Docker Compose and an HTTPS reverse proxy or Cloudflare Tunnel are required. The single `docker-compose.yml` includes synchronization and browser administration, using the `latest` image. Back up data and fill in the administrator/origin settings below before upgrading, then run `docker compose pull` and `docker compose up -d`. To pin a release, change the tag to `v3.0.0`. The container port is published only on host loopback `127.0.0.1:8090`:
+Docker Compose and an HTTPS reverse proxy or Cloudflare Tunnel are required. The single `docker-compose.yml` includes synchronization and browser administration, using the `latest` image. Back up data and fill in the administrator/origin settings below before upgrading, then run `docker compose pull` and `docker compose up -d`. To pin a release, change the tag to `v3.0.1`. The container port is published only on host loopback `127.0.0.1:8090`:
 
 ```yaml
 services:

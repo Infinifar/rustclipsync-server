@@ -103,6 +103,7 @@ fn session_cas_idempotency_pause_revoke_and_ttl_are_fenced() {
     assert_eq!(
         mutate(&mut db, &rt, &d, Some(&a), None, "HTTP", 101)
             .unwrap()
+            .ack
             .version,
         1
     );
@@ -131,6 +132,7 @@ fn session_cas_idempotency_pause_revoke_and_ttl_are_fenced() {
     assert!(
         mutate(&mut db, &rt, &d, None, Some(&r), "HTTP", 105)
             .unwrap()
+            .ack
             .revoked
     );
     a.version = 4;
@@ -459,6 +461,7 @@ async fn websocket_and_http_share_cas_and_old_close_cannot_disable_new_session()
                 now
             )
             .unwrap()
+            .ack
             .version,
             1
         );
@@ -590,6 +593,87 @@ fn late_ws_close_cannot_clear_a_same_session_http_fallback_lease() {
         session(&db, &rt, &device, &req.session_id, false, 102).is_ok(),
         "old WS close must preserve a confirmed HTTP fallback lease"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_ws_duplicate_and_close_preserve_an_already_accepted_http_lease() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message as WsMessage, client::IntoClientRequest},
+    };
+    let (app, router) = fixture();
+    let device = identity(&*app.db.lock().await);
+    let input = update_request(1);
+    let mut frame = serde_json::to_value(&input).unwrap();
+    let accepted = send(
+        &router,
+        &device,
+        None,
+        Method::PUT,
+        &format!("/api/devices/{}/sync-direction", device.id),
+        frame.clone(),
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    let capacity = u32::try_from(app.direction.sockets.available_permits()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket_router = router.clone();
+    let task = tokio::spawn(async move { axum::serve(listener, socket_router).await.unwrap() });
+    let mut request = format!("ws://{address}/api/ws")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-rcs-protocol", PROTOCOL.parse().unwrap());
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}:{}", device.id, "ab".repeat(32))
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    frame["type"] = serde_json::json!("SyncDirectionUpdate");
+    socket
+        .send(WsMessage::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["type"],
+        "SyncDirectionAck"
+    );
+    socket.close(None).await.unwrap();
+    let _closed = tokio::time::timeout(
+        Duration::from_secs(3),
+        app.direction.sockets.acquire_many(capacity),
+    )
+    .await
+    .expect("server must finish handling the close")
+    .unwrap();
+    let response = send(
+        &router,
+        &device,
+        Some(&input.session_id),
+        Method::GET,
+        "/api/state",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "closing a delayed WebSocket must preserve the HTTP lease"
+    );
+    task.abort();
 }
 
 #[tokio::test]
@@ -753,7 +837,7 @@ fn process_restart_discards_online_lease_but_preserves_fixed_ttl_backfill() {
     let rt = Runtime::default();
     let source = identity(&db);
     let receiver = identity(&db);
-    let request = control(&mut db, &rt, &receiver, SyncDirection::ReceiveOnly, 100);
+    let mut request = control(&mut db, &rt, &receiver, SyncDirection::ReceiveOnly, 100);
     let id = message(&db, &source, 1, 101);
     distribute(&db, &rt, &source.id, &id, 1, 101).unwrap();
     restart(&mut db).unwrap();
@@ -764,6 +848,62 @@ fn process_restart_discards_online_lease_but_preserves_fixed_ttl_backfill() {
             .code,
         "SESSION_OFFLINE"
     );
-    control(&mut db, &rt, &receiver, SyncDirection::ReceiveOnly, 103);
+    request.connect = false;
+    request.version = 2;
+    mutate(&mut db, &rt, &receiver, Some(&request), None, "HTTP", 103).unwrap();
+    assert_eq!(
+        delivery(&db, &receiver).unwrap(),
+        Some((id, 1)),
+        "the next report on the existing session must offer the retained candidate"
+    );
+}
+
+#[test]
+fn same_session_lease_recovery_promotes_once_with_the_original_deadline() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::api::init(&db).unwrap();
+    let rt = Runtime::default();
+    let source = identity(&db);
+    let receiver = identity(&db);
+    set_window(&mut db, &rt, "fixture", 1).unwrap();
+    let mut request = control(&mut db, &rt, &receiver, SyncDirection::ReceiveOnly, 100);
+    let id = message(&db, &source, 1, 131);
+    distribute(&db, &rt, &source.id, &id, 1, 131).unwrap();
+    assert!(delivery(&db, &receiver).unwrap().is_none());
+
+    request.connect = false;
+    request.version = 2;
+    mutate(&mut db, &rt, &receiver, Some(&request), None, "HTTP", 150).unwrap();
     assert_eq!(delivery(&db, &receiver).unwrap(), Some((id, 1)));
+    assert_eq!(issued(&db, &receiver.id).unwrap(), 1);
+
+    request.version = 3;
+    mutate(&mut db, &rt, &receiver, Some(&request), None, "HTTP", 174).unwrap();
+    mutate(&mut db, &rt, &receiver, Some(&request), None, "HTTP", 176).unwrap();
+    session(&db, &rt, &receiver, &request.session_id, false, 191).unwrap();
+    assert!(delivery(&db, &receiver).unwrap().is_none());
+    assert_eq!(rt.metrics.backfills.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn zero_window_same_session_recovery_restores_only_future_live_delivery() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::api::init(&db).unwrap();
+    let rt = Runtime::default();
+    let source = identity(&db);
+    let receiver = identity(&db);
+    let mut request = control(&mut db, &rt, &receiver, SyncDirection::ReceiveOnly, 100);
+    let first = message(&db, &source, 1, 101);
+    distribute(&db, &rt, &source.id, &first, 1, 101).unwrap();
+    set_window(&mut db, &rt, "fixture", 0).unwrap();
+    assert_eq!(delivery(&db, &receiver).unwrap(), Some((first, 1)));
+    restart(&mut db).unwrap();
+
+    request.connect = false;
+    request.version = 2;
+    mutate(&mut db, &rt, &receiver, Some(&request), None, "HTTP", 102).unwrap();
+    assert!(delivery(&db, &receiver).unwrap().is_none());
+    let second = message(&db, &source, 2, 103);
+    distribute(&db, &rt, &source.id, &second, 2, 103).unwrap();
+    assert_eq!(delivery(&db, &receiver).unwrap(), Some((second, 2)));
 }
